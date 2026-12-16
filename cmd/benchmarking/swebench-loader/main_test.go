@@ -2997,6 +2997,30 @@ func TestConvertTraceAndRunCLIFlags(t *testing.T) {
 		t.Fatalf("runCmd -convert-trace did not forward flags: pace=%v write=%+v", loaded2.PaceStartToStart, loaded2.Steps[0].Write)
 	}
 
+	// 3b. convert-trace and run -convert-trace forward -portable-replay.
+	out3 := filepath.Join(dir, "out3")
+	if err := convertTraceCmd([]string{"-in", trPath, "-out", out3, "-portable-replay"}); err != nil {
+		t.Fatalf("convertTraceCmd -portable-replay: %v", err)
+	}
+	loaded3, err := swebench.LoadTrajectory(filepath.Join(out3, "trajectory.yaml"))
+	if err != nil {
+		t.Fatalf("LoadTrajectory(out3): %v", err)
+	}
+	if !strings.Contains(loaded3.Steps[2].Run, "portable-replay:") {
+		t.Fatalf("convert-trace -portable-replay did not normalize run_tests.sh: %q", loaded3.Steps[2].Run)
+	}
+	out4 := filepath.Join(dir, "out4")
+	if err := runCmd([]string{"-convert-trace", trPath, "-trace-out", out4, "-portable-replay"}); err != nil {
+		t.Fatalf("runCmd -convert-trace -portable-replay: %v", err)
+	}
+	loaded4, err := swebench.LoadTrajectory(filepath.Join(out4, "trajectory.yaml"))
+	if err != nil {
+		t.Fatalf("LoadTrajectory(out4): %v", err)
+	}
+	if !strings.Contains(loaded4.Steps[2].Run, "portable-replay:") {
+		t.Fatalf("run -convert-trace -portable-replay did not normalize run_tests.sh: %q", loaded4.Steps[2].Run)
+	}
+
 	// 4. run -dry-run with a read step and the default (substrate) backend MUST PASS (SL-26).
 	if err := runCmd([]string{
 		"-dataset", filepath.Join(out1, "instances.jsonl"),

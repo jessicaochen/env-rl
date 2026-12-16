@@ -209,6 +209,8 @@ type JobSpec struct {
 	Dataset         string            `json:"dataset,omitempty"`
 	DatasetPath     string            `json:"dataset_path,omitempty"`
 	Trajectory      string            `json:"trajectory,omitempty"`
+	TrajectoriesDir string            `json:"trajectories_dir,omitempty"`
+	SchedulePath    string            `json:"schedule_path,omitempty"`
 	ImagePrefix     string            `json:"image_prefix,omitempty"`
 	Park            ParkPolicy        `json:"park,omitempty"`
 	ParkPolicy      ParkPolicy        `json:"park_policy,omitempty"`
@@ -308,10 +310,10 @@ func (j JobSpec) Validate() error {
 	if j.Kind != "" {
 		switch j.Kind {
 		case "simulated":
-			if j.Dataset == "" && j.DatasetPath == "" && j.Mode == "" {
+			if j.Dataset == "" && j.DatasetPath == "" && j.SchedulePath == "" && j.TrajectoriesDir == "" && j.Mode == "" {
 				return fmt.Errorf("job %q: simulated job requires dataset and trajectory", j.Name)
 			}
-			if j.Dataset != "" && j.Trajectory == "" && j.Mode == "" {
+			if j.Dataset != "" && j.Trajectory == "" && j.TrajectoriesDir == "" && j.SchedulePath == "" && j.Mode == "" {
 				return fmt.Errorf("job %q: simulated job requires dataset and trajectory", j.Name)
 			}
 			if j.RealMode != "" {

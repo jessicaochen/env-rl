@@ -501,6 +501,12 @@ type jobAccum struct {
 	rewarded int
 	steps    map[int]int
 	ttfi     []float64
+	wake     []float64
+	ops      int
+	errCount int
+	runMS    float64
+	minStart time.Time
+	maxEnd   time.Time
 	faults   *faultTracker
 }
 
@@ -777,6 +783,25 @@ func (b *Builder) Add(e Event) {
 		}
 	}
 	ja := b.ensureJob(e.Job)
+	if ja != nil {
+		if !e.Time.IsZero() && e.Event != EventReap {
+			evStart := e.Time
+			if e.DurMS > 0 {
+				evStart = e.Time.Add(-time.Duration(e.DurMS * float64(time.Millisecond)))
+			}
+			if ja.minStart.IsZero() || evStart.Before(ja.minStart) {
+				ja.minStart = evStart
+			}
+			if ja.maxEnd.IsZero() || e.Time.After(ja.maxEnd) {
+				ja.maxEnd = e.Time
+			}
+		}
+		switch e.Event {
+		case EventRun, EventBarrier, EventPark, EventPrewarm, EventReap, EventThink:
+		default:
+			ja.ops++
+		}
+	}
 	if b.faults == nil {
 		b.faults = newFaultTracker()
 	}
@@ -958,6 +983,9 @@ func (b *Builder) Add(e Event) {
 		if e.Err != "" {
 			b.errs[e.Err]++
 		}
+		if ja != nil {
+			ja.errCount++
+		}
 	}
 	switch e.Event {
 	case EventRun:
@@ -974,6 +1002,9 @@ func (b *Builder) Add(e Event) {
 		}
 		b.runs = append(b.runs, e.DurMS)
 		b.rep.RunMS = e.DurMS
+		if ja != nil && e.DurMS > 0 {
+			ja.runMS = e.DurMS
+		}
 		b.labels.add(e.Labels)
 		b.rep.WorkingSetHits = e.WorkingSetHits
 		b.rep.WorkingSetMisses = e.WorkingSetMisses
@@ -1123,6 +1154,9 @@ func (b *Builder) Add(e Event) {
 			b.wakes[e.Step] = append(b.wakes[e.Step], e.DurMS)
 			if e.Step > 0 {
 				b.stepReused[e.Step]++
+			}
+			if ja != nil {
+				ja.wake = append(ja.wake, e.DurMS)
 			}
 		}
 	}
@@ -1455,11 +1489,23 @@ func (b *Builder) Finish() *Report {
 			if ja.faults != nil {
 				js.FaultClassification = ja.faults.Finish()
 			}
-			if len(ja.ttfi) > 0 {
-				js.Metrics = map[string]schema.MetricSummary{
-					"ttfi_ms": makeMetricSummary(ja.ttfi, "ms"),
-				}
+			metrics := map[string]schema.MetricSummary{
+				"error_count": SingleScalarSummary(float64(ja.errCount), "errors"),
 			}
+			if len(ja.ttfi) > 0 {
+				metrics["ttfi_ms"] = makeMetricSummary(ja.ttfi, "ms")
+			}
+			if len(ja.wake) > 0 {
+				metrics["wake_ms"] = makeMetricSummary(ja.wake, "ms")
+			}
+			durMS := ja.runMS
+			if durMS <= 0 && !ja.minStart.IsZero() && !ja.maxEnd.IsZero() && ja.maxEnd.After(ja.minStart) {
+				durMS = float64(ja.maxEnd.Sub(ja.minStart).Milliseconds())
+			}
+			if durMS > 0 && ja.ops > 0 {
+				metrics["ops_per_s"] = SingleScalarSummary(round2(float64(ja.ops)/(durMS/1000.0)), "ops/s")
+			}
+			js.Metrics = metrics
 			rep.Jobs[jobName] = js
 			stepCopy := make(map[int]int, len(ja.steps))
 			for stNum, cnt := range ja.steps {
@@ -2948,6 +2994,26 @@ func SummarizeGlob(pattern string) (*Report, error) {
 	return SummarizeFiles(matches)
 }
 
+// SummarizeDir merges all JSONL event shards under dir/events/*.jsonl (or
+// falls back to dir/events.jsonl when no shards are present) in a single
+// streaming Builder pass.
+func SummarizeDir(dir string) (*Report, error) {
+	matches, err := filepath.Glob(filepath.Join(dir, "events", "*.jsonl"))
+	if err != nil {
+		return nil, fmt.Errorf("glob events in %q: %w", dir, err)
+	}
+	if len(matches) == 0 {
+		fallback := filepath.Join(dir, "events.jsonl")
+		if info, statErr := os.Stat(fallback); statErr == nil && !info.IsDir() {
+			matches = []string{fallback}
+		}
+	}
+	if len(matches) == 0 {
+		return nil, fmt.Errorf("no event files found in %q", dir)
+	}
+	return SummarizeFiles(matches)
+}
+
 // ReadEvents reads a JSONL events file.
 func ReadEvents(r io.Reader) ([]Event, error) {
 	sc := bufio.NewScanner(r)
@@ -3143,6 +3209,38 @@ func (rep *Report) WriteText(w io.Writer) {
 		fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%d\t%.0f\t%.0f\t%.0f\n", s.Event, s.Name, s.Count, s.Failed, s.Retried, s.P50MS, s.P95MS, s.MaxMS)
 	}
 	tw.Flush()
+	if len(rep.Jobs) > 0 {
+		fmt.Fprintln(w)
+		tw = tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "job\ttasks\trewarded\tfailed\terrors\tttfi_p50_ms\twake_p50_ms\tops_per_s")
+		jobNames := make([]string, 0, len(rep.Jobs))
+		for jn := range rep.Jobs {
+			jobNames = append(jobNames, jn)
+		}
+		sort.Strings(jobNames)
+		for _, jn := range jobNames {
+			js := rep.Jobs[jn]
+			ttfiP50 := "-"
+			if m, ok := js.Metrics["ttfi_ms"]; ok && m.Count > 0 {
+				ttfiP50 = fmt.Sprintf("%.0f", m.P50)
+			}
+			wakeP50 := "-"
+			if m, ok := js.Metrics["wake_ms"]; ok && m.Count > 0 {
+				wakeP50 = fmt.Sprintf("%.0f", m.P50)
+			}
+			opsPerS := "-"
+			if m, ok := js.Metrics["ops_per_s"]; ok && m.Count > 0 {
+				opsPerS = fmt.Sprintf("%.2f", m.P50)
+			}
+			errCount := 0
+			if m, ok := js.Metrics["error_count"]; ok && m.Count > 0 {
+				errCount = int(m.Sum)
+			}
+			fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%s\t%s\t%s\n",
+				jn, js.Tasks, js.Rewarded, js.Failed, errCount, ttfiP50, wakeP50, opsPerS)
+		}
+		tw.Flush()
+	}
 	if len(rep.Steps) > 0 {
 		fmt.Fprintln(w)
 		tw = tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
@@ -3275,6 +3373,40 @@ func (rep *Report) WriteMarkdown(w io.Writer) {
 	}
 
 	writeFaultClassificationMarkdown(w, rep.FaultClassification)
+
+	if len(rep.Jobs) > 0 {
+		fmt.Fprintln(w, "\n## Per-Job Breakdown")
+		fmt.Fprintln(w, "| Job | Tasks | Rewarded | Failed | Errors | TTFI P50 (ms) | TTFI P95 (ms) | Wake P50 (ms) | Wake P95 (ms) | Ops/s |")
+		fmt.Fprintln(w, "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+		jobNames := make([]string, 0, len(rep.Jobs))
+		for jn := range rep.Jobs {
+			jobNames = append(jobNames, jn)
+		}
+		sort.Strings(jobNames)
+		for _, jn := range jobNames {
+			js := rep.Jobs[jn]
+			ttfiP50, ttfiP95 := "-", "-"
+			if m, ok := js.Metrics["ttfi_ms"]; ok && m.Count > 0 {
+				ttfiP50 = fmt.Sprintf("%.1f", m.P50)
+				ttfiP95 = fmt.Sprintf("%.1f", m.P95)
+			}
+			wakeP50, wakeP95 := "-", "-"
+			if m, ok := js.Metrics["wake_ms"]; ok && m.Count > 0 {
+				wakeP50 = fmt.Sprintf("%.1f", m.P50)
+				wakeP95 = fmt.Sprintf("%.1f", m.P95)
+			}
+			opsPerS := "-"
+			if m, ok := js.Metrics["ops_per_s"]; ok && m.Count > 0 {
+				opsPerS = fmt.Sprintf("%.2f", m.P50)
+			}
+			errCount := 0
+			if m, ok := js.Metrics["error_count"]; ok && m.Count > 0 {
+				errCount = int(m.Sum)
+			}
+			fmt.Fprintf(w, "| %s | %d | %d | %d | %d | %s | %s | %s | %s | %s |\n",
+				jn, js.Tasks, js.Rewarded, js.Failed, errCount, ttfiP50, ttfiP95, wakeP50, wakeP95, opsPerS)
+		}
+	}
 
 	if rep.ScopeEnabled(schema.ScopeRL) && len(rep.RolloutBreakdown) > 0 {
 		fmt.Fprintln(w, "\n## Per-Step Rollout Decomposition")

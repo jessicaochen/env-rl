@@ -15,11 +15,14 @@
 package job
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -344,5 +347,302 @@ func TestScenarioRunnerMapsKindToDriver(t *testing.T) {
 	}
 	if _, err := sr.buildDriver(0, schema.JobSpec{Name: "x", Kind: "other"}, schema.ScheduledJob{}, "run"); err == nil || !strings.Contains(err.Error(), "unsupported job mode") {
 		t.Fatalf("an unknown kind must still be refused, got %v", err)
+	}
+}
+
+type slowRecordingEnvClient struct {
+	seq         atomic.Int64
+	execDelay   time.Duration
+	mu          sync.Mutex
+	instanceIDs []string
+}
+
+func (s *slowRecordingEnvClient) Create(_ context.Context, _, instanceID string) (swebench.EnvHandle, error) {
+	s.mu.Lock()
+	s.instanceIDs = append(s.instanceIDs, instanceID)
+	s.mu.Unlock()
+	id := s.seq.Add(1)
+	return swebench.EnvHandle{
+		Name:   fmt.Sprintf("env-%d", id),
+		Source: string(schema.SourceWarmPool),
+	}, nil
+}
+
+func (s *slowRecordingEnvClient) Exec(ctx context.Context, _, _ string, _ time.Duration) (swebench.ExecResult, error) {
+	if s.execDelay > 0 {
+		t := time.NewTimer(s.execDelay)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			return swebench.ExecResult{}, ctx.Err()
+		case <-t.C:
+		}
+	}
+	return swebench.ExecResult{ExitCode: 0, Stdout: "ok"}, nil
+}
+
+func (s *slowRecordingEnvClient) Delete(_ context.Context, _ string) error {
+	return nil
+}
+
+func (s *slowRecordingEnvClient) Snapshot(_ context.Context, envName string) (string, error) {
+	return "snap-" + envName, nil
+}
+
+func (s *slowRecordingEnvClient) Resume(_ context.Context, snapshot, _, instanceID string) (swebench.EnvHandle, error) {
+	s.mu.Lock()
+	s.instanceIDs = append(s.instanceIDs, instanceID)
+	s.mu.Unlock()
+	return swebench.EnvHandle{
+		Name:   "resumed-" + snapshot,
+		Source: string(schema.SourceSnapshotResume),
+	}, nil
+}
+
+func TestScenarioRunnerMultiJobStaggeredTraceReplay(t *testing.T) {
+	dir := t.TempDir()
+	inputsDir := filepath.Join(dir, "inputs")
+
+	jobConfigs := []struct {
+		name     string
+		offsetMS float64
+	}{
+		{name: "job-a", offsetMS: 0},
+		{name: "job-b", offsetMS: 50},
+		{name: "job-c", offsetMS: 100},
+	}
+
+	var specs []schema.JobSpec
+	for _, jc := range jobConfigs {
+		trajDir := filepath.Join(inputsDir, jc.name, "trajectories")
+		if err := os.MkdirAll(trajDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		trajName := "trace-" + jc.name + "-0"
+		trajYAML := fmt.Sprintf("name: %s\nsteps:\n  - name: step-0\n    run: echo ok\n    reward: true\n", trajName)
+		if err := os.WriteFile(filepath.Join(trajDir, trajName+".yaml"), []byte(trajYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		schedPath := filepath.Join(inputsDir, jc.name, "schedule.json")
+		jobSched := &schema.Schedule{
+			SchemaVersion: schema.SchemaVersion,
+			ScenarioName:  jc.name,
+			Seed:          7,
+			Jobs: []schema.ScheduledJob{
+				{
+					Job:           jc.name,
+					StartOffsetMS: jc.offsetMS,
+					ParkPolicy:    schema.ParkPolicyHold,
+					Steps: []schema.ScheduledStep{
+						{
+							Step: 1,
+							Tasks: []schema.ScheduledTask{
+								{InstanceID: "shared-inst-0", Image: "img:latest", Trajectory: trajName, Rollout: 0},
+								{InstanceID: "shared-inst-1", Image: "img:latest", Trajectory: trajName, Rollout: 1},
+							},
+						},
+					},
+				},
+			},
+		}
+		if err := swebench.WriteSchedule(schedPath, jobSched); err != nil {
+			t.Fatal(err)
+		}
+
+		specs = append(specs, schema.JobSpec{
+			Name:            jc.name,
+			Kind:            "simulated",
+			StartOffsetMS:   jc.offsetMS,
+			Concurrency:     1,
+			ParkPolicy:      schema.ParkPolicyHold,
+			TrajectoriesDir: trajDir,
+			SchedulePath:    schedPath,
+		})
+	}
+
+	outDir := filepath.Join(dir, "out")
+	sharedClient := &slowRecordingEnvClient{execDelay: 80 * time.Millisecond}
+	sc := &schema.Scenario{
+		SchemaVersion: schema.SchemaVersion,
+		Name:          "staggered-trace-replay",
+		Seed:          123,
+		SUT: schema.SUTSpec{
+			Backend: "substrate",
+			Access:  "ate-env-api",
+		},
+		Jobs: specs,
+	}
+	if err := sc.Validate(); err != nil {
+		t.Fatalf("Scenario.Validate: %v", err)
+	}
+
+	runner := &ScenarioRunner{
+		RunID:    "run-staggered",
+		Scenario: sc,
+		OutDir:   outDir,
+		ClientFunc: func(_ schema.JobSpec) swebench.EnvClient {
+			return sharedClient
+		},
+	}
+	if err := runner.Run(context.Background()); err != nil {
+		t.Fatalf("ScenarioRunner.Run: %v", err)
+	}
+
+	// 1. Verify merged schedule.json contains all 3 jobs.
+	mergedSched, err := swebench.ReadSchedule(filepath.Join(outDir, "schedule.json"))
+	if err != nil {
+		t.Fatalf("ReadSchedule: %v", err)
+	}
+	if len(mergedSched.Jobs) != 3 {
+		t.Fatalf("len(mergedSched.Jobs) = %d, want 3", len(mergedSched.Jobs))
+	}
+	for i, jc := range jobConfigs {
+		if mergedSched.Jobs[i].Job != jc.name {
+			t.Fatalf("mergedSched.Jobs[%d].Job = %q, want %q", i, mergedSched.Jobs[i].Job, jc.name)
+		}
+		if mergedSched.Jobs[i].StartOffsetMS != jc.offsetMS {
+			t.Fatalf("mergedSched.Jobs[%d].StartOffsetMS = %v, want %v", i, mergedSched.Jobs[i].StartOffsetMS, jc.offsetMS)
+		}
+	}
+
+	// 2. Verify events.jsonl has distinct job names, namespaced env IDs, and genuine temporal overlap.
+	eventsPath := filepath.Join(outDir, "events.jsonl")
+	f, err := os.Open(eventsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	type span struct {
+		minTS time.Time
+		maxTS time.Time
+		envs  map[string]bool
+	}
+	spans := make(map[string]*span)
+	envOwners := make(map[string]string)
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		var ev swebench.Event
+		if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
+			t.Fatalf("unmarshal event: %v", err)
+		}
+		if ev.Job == "" {
+			continue
+		}
+		sp, ok := spans[ev.Job]
+		if !ok {
+			sp = &span{minTS: ev.Time, maxTS: ev.Time, envs: make(map[string]bool)}
+			spans[ev.Job] = sp
+		}
+		if ev.Time.Before(sp.minTS) {
+			sp.minTS = ev.Time
+		}
+		if ev.Time.After(sp.maxTS) {
+			sp.maxTS = ev.Time
+		}
+		if ev.Env != "" {
+			if !strings.HasPrefix(ev.Env, ev.Job+"-") {
+				t.Fatalf("event env %q does not have job prefix %q", ev.Env, ev.Job+"-")
+			}
+			if prev, exists := envOwners[ev.Env]; exists && prev != ev.Job {
+				t.Fatalf("env %q collided across jobs %q and %q", ev.Env, prev, ev.Job)
+			}
+			envOwners[ev.Env] = ev.Job
+			sp.envs[ev.Env] = true
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(spans) != 3 {
+		t.Fatalf("len(spans) = %d, want 3", len(spans))
+	}
+
+	// Check genuine temporal overlap across all pairs.
+	pairs := [][2]string{{"job-a", "job-b"}, {"job-b", "job-c"}, {"job-a", "job-c"}}
+	for _, p := range pairs {
+		a, b := spans[p[0]], spans[p[1]]
+		overlapStart := a.minTS
+		if b.minTS.After(overlapStart) {
+			overlapStart = b.minTS
+		}
+		overlapEnd := a.maxTS
+		if b.maxTS.Before(overlapEnd) {
+			overlapEnd = b.maxTS
+		}
+		if !overlapStart.Before(overlapEnd) {
+			t.Fatalf("expected temporal overlap between %s [%s..%s] and %s [%s..%s]",
+				p[0], a.minTS.Format(time.RFC3339Nano), a.maxTS.Format(time.RFC3339Nano),
+				p[1], b.minTS.Format(time.RFC3339Nano), b.maxTS.Format(time.RFC3339Nano))
+		}
+	}
+
+	// Verify sharedClient received namespaced instance IDs for every Create.
+	for _, instID := range sharedClient.instanceIDs {
+		if !strings.HasPrefix(instID, "job-a--") && !strings.HasPrefix(instID, "job-b--") && !strings.HasPrefix(instID, "job-c--") {
+			t.Fatalf("sharedClient received un-namespaced instanceID %q", instID)
+		}
+	}
+
+	// 3. Verify BuildReport sees all 3 jobs and interference.
+	rep, err := swebench.BuildReport(eventsPath)
+	if err != nil {
+		t.Fatalf("BuildReport: %v", err)
+	}
+	if len(rep.Jobs) != 3 {
+		t.Fatalf("len(rep.Jobs) = %d, want 3", len(rep.Jobs))
+	}
+	if rep.Interference == nil || rep.Interference.ActiveJobs != 3 {
+		t.Fatalf("expected Interference.ActiveJobs = 3, got %+v", rep.Interference)
+	}
+}
+
+func TestStageJobInputsGCSAndLocal(t *testing.T) {
+	dir := t.TempDir()
+	execFake := &fakeCmdExecutor{}
+
+	// Local paths must not invoke gcloud.
+	localSpec := schema.JobSpec{
+		Name:            "local-job",
+		TrajectoriesDir: "/tmp/local-trajs",
+		SchedulePath:    "/tmp/local-sched.json",
+	}
+	if err := StageJobInputs(context.Background(), dir, &localSpec, execFake); err != nil {
+		t.Fatalf("StageJobInputs(local): %v", err)
+	}
+	if len(execFake.calls) != 0 {
+		t.Fatalf("expected no gcloud calls for local paths, got %v", execFake.calls)
+	}
+	if localSpec.TrajectoriesDir != "/tmp/local-trajs" || localSpec.SchedulePath != "/tmp/local-sched.json" {
+		t.Fatalf("local paths were unexpectedly modified: %+v", localSpec)
+	}
+
+	// gs:// paths must invoke gcloud storage cp -r into $ARTIFACT_DIR/inputs/<job>/.
+	gcsSpec := schema.JobSpec{
+		Name:            "gcs-job",
+		TrajectoriesDir: "gs://my-bucket/run/trajectories/",
+		SchedulePath:    "gs://my-bucket/run/schedule.json",
+	}
+	if err := StageJobInputs(context.Background(), dir, &gcsSpec, execFake); err != nil {
+		t.Fatalf("StageJobInputs(gcs): %v", err)
+	}
+	if len(execFake.calls) != 2 {
+		t.Fatalf("expected 2 gcloud calls, got %d: %v", len(execFake.calls), execFake.calls)
+	}
+	wantStageDir := filepath.Join(dir, "inputs", "gcs-job")
+	if !strings.Contains(execFake.calls[0], "gcloud storage cp -r gs://my-bucket/run/schedule.json "+wantStageDir+"/") {
+		t.Fatalf("unexpected schedule stage command: %q", execFake.calls[0])
+	}
+	wantTrajDir := filepath.Join(wantStageDir, "trajectories")
+	if !strings.Contains(execFake.calls[1], "gcloud storage cp -r gs://my-bucket/run/trajectories "+wantTrajDir) {
+		t.Fatalf("unexpected trajectories stage command: %q", execFake.calls[1])
+	}
+	if gcsSpec.SchedulePath != filepath.Join(wantStageDir, "schedule.json") {
+		t.Fatalf("staged SchedulePath = %q, want %q", gcsSpec.SchedulePath, filepath.Join(wantStageDir, "schedule.json"))
+	}
+	if gcsSpec.TrajectoriesDir != wantTrajDir {
+		t.Fatalf("staged TrajectoriesDir = %q, want %q", gcsSpec.TrajectoriesDir, wantTrajDir)
 	}
 }
