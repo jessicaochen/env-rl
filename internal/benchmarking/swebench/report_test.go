@@ -1207,3 +1207,43 @@ func TestSummarizeDirMultiJobShards(t *testing.T) {
 		t.Fatalf("reloaded report.json Jobs mismatch: %+v", reloaded.Jobs)
 	}
 }
+
+func TestInterferenceBuckets(t *testing.T) {
+	base := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	b := NewBuilder()
+	// job-a active [0s, 30s]
+	// job-b active [10s, 30s]
+	// job-c active [20s, 30s]
+	events := []Event{
+		// t=2s: only job-a active -> bucket "1"
+		{Time: base.Add(2 * time.Second), Job: "job-a", Step: 1, Event: EventPhase, Name: "create", OK: true, DurMS: 100, SlotWaitMS: 5},
+		// t=15s: job-a + job-b active -> bucket "2"
+		{Time: base.Add(15 * time.Second), Job: "job-a", Step: 2, Event: EventPhase, Name: "create", OK: true, DurMS: 200, SlotWaitMS: 15},
+		{Time: base.Add(15 * time.Second), Job: "job-b", Step: 1, Event: EventPhase, Name: "create", OK: true, DurMS: 250, SlotWaitMS: 20},
+		// t=25s: job-a + job-b + job-c active -> bucket "3+"
+		{Time: base.Add(25 * time.Second), Job: "job-a", Step: 3, Event: EventPhase, Name: "create", OK: true, DurMS: 400, SlotWaitMS: 50},
+		{Time: base.Add(25 * time.Second), Job: "job-b", Step: 2, Event: EventPhase, Name: "create", OK: true, DurMS: 450, SlotWaitMS: 60},
+		{Time: base.Add(25 * time.Second), Job: "job-c", Step: 1, Event: EventPhase, Name: "create", OK: true, DurMS: 500, SlotWaitMS: 70},
+	}
+	for _, ev := range events {
+		b.Add(ev)
+	}
+	rep := b.Finish()
+	if rep.Interference == nil {
+		t.Fatalf("expected Interference summary, got nil")
+	}
+	for _, key := range []string{"1", "2", "3+"} {
+		if _, ok := rep.Interference.Buckets[key]; !ok {
+			t.Fatalf("missing interference bucket %q in %+v", key, rep.Interference.Buckets)
+		}
+	}
+	if b1 := rep.Interference.Buckets["1"]; b1.CreateP50MS != 100 || b1.SlotWaitP50MS != 5 {
+		t.Fatalf("bucket 1 mismatch: %+v", b1)
+	}
+	if b2 := rep.Interference.Buckets["2"]; b2.CreateP50MS < 200 || b2.CreateP50MS > 250 {
+		t.Fatalf("bucket 2 mismatch: %+v", b2)
+	}
+	if b3 := rep.Interference.Buckets["3+"]; b3.CreateP50MS != 450 || b3.SlotWaitP50MS != 60 {
+		t.Fatalf("bucket 3+ mismatch: %+v", b3)
+	}
+}

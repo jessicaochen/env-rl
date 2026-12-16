@@ -151,8 +151,11 @@ type Config struct {
 	// ArrivalRate is the target Poisson arrival rate (tasks/sec) in ModeOpenLoop.
 	ArrivalRate float64
 	// Duration bounds the open-loop arrival window when set.
-	Duration     time.Duration
-	Concurrency  int
+	Duration time.Duration
+	// SpeedMultiplier scales replay timings (> 0, default 1.0): divides
+	// Step.Think, StepPause, and open-loop Duration, and multiplies ArrivalRate.
+	SpeedMultiplier float64
+	Concurrency     int
 	JobName      string
 	SnapshotLoop bool
 
@@ -1217,15 +1220,48 @@ func dispatchOpenLoop(
 	return nil
 }
 
+func effectiveSpeed(speed float64) float64 {
+	if speed <= 0 {
+		return 1.0
+	}
+	return speed
+}
+
+func scaleDuration(d time.Duration, speed float64) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	sp := effectiveSpeed(speed)
+	if sp == 1.0 {
+		return d
+	}
+	return time.Duration(float64(d) / sp)
+}
+
+func computeThinkWait(think time.Duration, paceStartToStart bool, lastStepDur time.Duration, speed float64) time.Duration {
+	if think <= 0 {
+		return 0
+	}
+	waitDur := scaleDuration(think, speed)
+	if paceStartToStart && lastStepDur > 0 {
+		waitDur -= lastStepDur
+	}
+	if waitDur < 0 {
+		return 0
+	}
+	return waitDur
+}
+
 // runOpenLoop dispatches tasks according to a Poisson arrival process with rate
 // ArrivalRate (tasks/sec), bounded by Width concurrent slots, and records the
 // time each arriving task waited for a concurrency slot in Event.SlotWaitMS.
 func (r *runner) runOpenLoop(ctx context.Context, envs []*environment) {
 	var deadline time.Time
 	if r.cfg.Duration > 0 {
-		deadline = time.Now().Add(r.cfg.Duration)
+		deadline = time.Now().Add(scaleDuration(r.cfg.Duration, r.cfg.SpeedMultiplier))
 	}
-	_ = dispatchOpenLoop(ctx, r.cfg.Seed, r.cfg.ArrivalRate, r.cfg.Width, len(envs), deadline, func(i int, slotWaitMS float64) {
+	rate := r.cfg.ArrivalRate * effectiveSpeed(r.cfg.SpeedMultiplier)
+	_ = dispatchOpenLoop(ctx, r.cfg.Seed, rate, r.cfg.Width, len(envs), deadline, func(i int, slotWaitMS float64) {
 		env := envs[i]
 		env.slotWaitMS = slotWaitMS
 		if r.create(ctx, env, 0) {
@@ -1701,6 +1737,7 @@ func (r *runner) runScheduledSteps(ctx context.Context) error {
 			if stepPause <= 0 && st.StepPauseMS > 0 {
 				stepPause = time.Duration(st.StepPauseMS * float64(time.Millisecond))
 			}
+			stepPause = scaleDuration(stepPause, r.cfg.SpeedMultiplier)
 			if stepPause > 0 {
 				select {
 				case <-ctx.Done():
@@ -1937,10 +1974,7 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 		// ttfi or wake measurement, and the "model" has nothing to think
 		// about before it has seen the environment.
 		if s.Think > 0 && !first {
-			waitDur := time.Duration(s.Think)
-			if e.traj.PaceStartToStart && lastStepDur > 0 {
-				waitDur -= lastStepDur
-			}
+			waitDur := computeThinkWait(time.Duration(s.Think), e.traj.PaceStartToStart, lastStepDur, r.cfg.SpeedMultiplier)
 			if waitDur > 0 {
 				thinkStart := time.Now()
 				select {
@@ -2414,10 +2448,12 @@ func (r *Runner) runOpenLoop(ctx context.Context, rec *Recorder) error {
 	if rate <= 0 {
 		rate = 10.0
 	}
+	rate *= effectiveSpeed(r.Config.SpeedMultiplier)
 	dur := r.Config.Duration
 	if dur <= 0 {
 		dur = 100 * time.Millisecond
 	}
+	dur = scaleDuration(dur, r.Config.SpeedMultiplier)
 	instances := r.Config.Instances
 	if len(instances) == 0 {
 		instances = SyntheticInstances(4, "")
@@ -2582,7 +2618,8 @@ func (r *Runner) runClosedLoop(ctx context.Context, rec *Recorder) error {
 
 		if step.StepPauseMS > 0 && stepIdx < len(r.Scheduled.Steps)-1 {
 			pauseStart := time.Now()
-			if err := sleepFn(ctx, time.Duration(step.StepPauseMS*float64(time.Millisecond))); err != nil {
+			pauseDur := scaleDuration(time.Duration(step.StepPauseMS*float64(time.Millisecond)), r.Config.SpeedMultiplier)
+			if err := sleepFn(ctx, pauseDur); err != nil {
 				return err
 			}
 			rec.Emit(Event{
@@ -3043,10 +3080,7 @@ func (r *Runner) replayScheduledTrajectory(
 		var lastStepDur time.Duration
 		for i, s := range rendered.Steps {
 			if i > 0 && s.Think > 0 {
-				waitDur := time.Duration(s.Think)
-				if rendered.PaceStartToStart && lastStepDur > 0 {
-					waitDur -= lastStepDur
-				}
+				waitDur := computeThinkWait(time.Duration(s.Think), rendered.PaceStartToStart, lastStepDur, r.Config.SpeedMultiplier)
 				if waitDur > 0 {
 					thinkStart := time.Now()
 					if sErr := sleepFn(ctx, waitDur); sErr != nil {

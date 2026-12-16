@@ -115,30 +115,15 @@ type StepRolloutBreakdown struct {
 
 // StepInterference summarizes per-step cross-job contention when multiple jobs
 // execute concurrently against the same SUT.
-type StepInterference struct {
-	Step            int                `json:"step"`
-	ActiveJobs      int                `json:"active_jobs"`
-	TotalTasks      int                `json:"total_tasks"`
-	CreateP50MS     float64            `json:"create_p50_ms,omitempty"`
-	CreateP95MS     float64            `json:"create_p95_ms,omitempty"`
-	SlotWaitP50MS   float64            `json:"slot_wait_p50_ms,omitempty"`
-	SlotWaitP95MS   float64            `json:"slot_wait_p95_ms,omitempty"`
-	PerJobTasks     map[string]int     `json:"per_job_tasks,omitempty"`
-	PerJobTTFIP50MS map[string]float64 `json:"per_job_ttfi_p50_ms,omitempty"`
-}
+type StepInterference = schema.StepInterference
+
+// InterferenceBucket summarizes operation latencies grouped by the number of
+// concurrently active jobs ("1", "2", "3+").
+type InterferenceBucket = schema.InterferenceBucket
 
 // InterferenceSummary quantifies cross-job contention and tail-latency
 // amplification across concurrent jobs in a multi-job scenario.
-type InterferenceSummary struct {
-	ActiveJobs         int                `json:"active_jobs"`
-	OverlappingSteps   int                `json:"overlapping_steps"`
-	OverlapWindowCount int                `json:"overlap_window_count,omitempty"`
-	SlotWaitP50MS      float64            `json:"slot_wait_p50_ms,omitempty"`
-	SlotWaitP95MS      float64            `json:"slot_wait_p95_ms,omitempty"`
-	SlotWaitMaxMS      float64            `json:"slot_wait_max_ms,omitempty"`
-	TTFISpreadRatio    float64            `json:"ttfi_spread_ratio,omitempty"`
-	Steps              []StepInterference `json:"steps,omitempty"`
-}
+type InterferenceSummary = schema.InterferenceSummary
 
 // HeadlineBaseline summarizes the published baseline at a scale rung (TTFI and
 // its client-boundary sub-phases, peak/sustained acquisition throughput, and
@@ -373,6 +358,8 @@ type Report struct {
 	Jobs map[string]schema.JobReportSummary `json:"jobs,omitempty"`
 	// Interference summarizes cross-job contention when >1 job is active.
 	Interference *InterferenceSummary `json:"interference,omitempty"`
+	// SpeedMultiplier records the configured replay speed multiplier (> 0) for provenance.
+	SpeedMultiplier float64 `json:"speed_multiplier,omitempty"`
 	// AcquisitionSources counts how environments were acquired (warm_pool, cold_create, resume, etc.).
 	AcquisitionSources map[string]int `json:"acquisition_sources,omitempty"`
 	// Validity holds the result of evaluating Validity Rules 1-7.
@@ -576,11 +563,13 @@ type Builder struct {
 	jobs               map[string]*jobAccum
 	jobRunWS           map[string]wsSnapshot
 	stepJobBarrierWS   map[int]map[string]wsSnapshot
-	slotWaits          []float64
-	stepSlotWaits      map[int][]float64
-	stepCreates        map[int][]float64
-	stepJobTasks       map[int]map[string]int
-	stepJobTTFI        map[int]map[string][]float64
+	slotWaits           []float64
+	stepSlotWaits       map[int][]float64
+	stepCreates         map[int][]float64
+	stepJobTasks        map[int]map[string]int
+	stepJobTTFI         map[int]map[string][]float64
+	jobTimeWindow       map[string][2]time.Time
+	interferenceSamples []interferenceSample
 	sources            map[string]int
 	claimTimes         []time.Time
 	createTimes        []time.Time
@@ -637,6 +626,7 @@ func NewBuilder() *Builder {
 		stepCreates:        map[int][]float64{},
 		stepJobTasks:       map[int]map[string]int{},
 		stepJobTTFI:        map[int]map[string][]float64{},
+		jobTimeWindow:      map[string][2]time.Time{},
 		sources:            map[string]int{},
 		trainerStepMetrics: map[int]map[string]float64{},
 		trainerStepDurMS:   map[int]float64{},
@@ -870,6 +860,7 @@ func (b *Builder) Add(e Event) {
 				b.createTimes = append(b.createTimes, e.Time)
 			}
 			b.stepCreates[stepKey] = append(b.stepCreates[stepKey], e.DurMS)
+			b.recordInterferenceSample(e.Time, stepKey, "create", e.DurMS)
 		}
 	case EventDelete:
 		if e.OK {
@@ -895,12 +886,14 @@ func (b *Builder) Add(e Event) {
 				stepKey = 1
 			}
 			b.stepCreates[stepKey] = append(b.stepCreates[stepKey], e.DurMS)
+			b.recordInterferenceSample(e.Time, stepKey, "create", e.DurMS)
 			if ja != nil {
 				ja.ttfi = append(ja.ttfi, e.DurMS)
 				if b.stepJobTTFI[stepKey] == nil {
 					b.stepJobTTFI[stepKey] = map[string][]float64{}
 				}
 				b.stepJobTTFI[stepKey][e.Job] = append(b.stepJobTTFI[stepKey][e.Job], e.DurMS)
+				b.recordInterferenceSample(e.Time, stepKey, "ttfi", e.DurMS)
 			}
 		}
 	case EventTTFI:
@@ -917,6 +910,7 @@ func (b *Builder) Add(e Event) {
 				b.stepJobTTFI[stepKey] = map[string][]float64{}
 			}
 			b.stepJobTTFI[stepKey][e.Job] = append(b.stepJobTTFI[stepKey][e.Job], e.DurMS)
+			b.recordInterferenceSample(e.Time, stepKey, "ttfi", e.DurMS)
 		}
 	}
 
@@ -927,6 +921,17 @@ func (b *Builder) Add(e Event) {
 			stepKey = 1
 		}
 		b.stepSlotWaits[stepKey] = append(b.stepSlotWaits[stepKey], e.SlotWaitMS)
+		b.recordInterferenceSample(e.Time, stepKey, "slot_wait", e.SlotWaitMS)
+	}
+	if e.Job != "" && !e.Time.IsZero() {
+		win := b.jobTimeWindow[e.Job]
+		if win[0].IsZero() || e.Time.Before(win[0]) {
+			win[0] = e.Time
+		}
+		if win[1].IsZero() || e.Time.After(win[1]) {
+			win[1] = e.Time
+		}
+		b.jobTimeWindow[e.Job] = win
 	}
 
 	k := statKey{e.Event, ""}
@@ -2954,7 +2959,97 @@ func (b *Builder) buildInterferenceSummary() *InterferenceSummary {
 		}
 		sum.Steps = append(sum.Steps, si)
 	}
+
+	if len(b.interferenceSamples) > 0 {
+		type bucketAccum struct {
+			count     int
+			creates   []float64
+			ttfi      []float64
+			slotWaits []float64
+		}
+		accums := map[string]*bucketAccum{}
+		for _, smp := range b.interferenceSamples {
+			active := 0
+			if !smp.ts.IsZero() && len(b.jobTimeWindow) > 0 {
+				for _, win := range b.jobTimeWindow {
+					if !win[0].IsZero() && !smp.ts.Before(win[0]) && !smp.ts.After(win[1]) {
+						active++
+					}
+				}
+			}
+			if active == 0 {
+				active = len(b.stepJobTasks[smp.step])
+			}
+			if active < 1 {
+				active = 1
+			}
+			key := "1"
+			if active == 2 {
+				key = "2"
+			} else if active >= 3 {
+				key = "3+"
+			}
+			ba := accums[key]
+			if ba == nil {
+				ba = &bucketAccum{}
+				accums[key] = ba
+			}
+			ba.count++
+			switch smp.kind {
+			case "create":
+				ba.creates = append(ba.creates, smp.valMS)
+			case "ttfi":
+				ba.ttfi = append(ba.ttfi, smp.valMS)
+			case "slot_wait":
+				ba.slotWaits = append(ba.slotWaits, smp.valMS)
+			}
+		}
+		sum.Buckets = make(map[string]InterferenceBucket, len(accums))
+		for key, ba := range accums {
+			bucket := InterferenceBucket{
+				ActiveJobs: key,
+				Count:      ba.count,
+			}
+			if len(ba.creates) > 0 {
+				cp := append([]float64(nil), ba.creates...)
+				sort.Float64s(cp)
+				bucket.CreateP50MS = round1(percentile(cp, 0.50))
+				bucket.CreateP95MS = round1(percentile(cp, 0.95))
+			}
+			if len(ba.ttfi) > 0 {
+				cp := append([]float64(nil), ba.ttfi...)
+				sort.Float64s(cp)
+				bucket.TTFIP50MS = round1(percentile(cp, 0.50))
+				bucket.TTFIP95MS = round1(percentile(cp, 0.95))
+				bucket.TTFIMaxMS = round1(cp[len(cp)-1])
+			}
+			if len(ba.slotWaits) > 0 {
+				cp := append([]float64(nil), ba.slotWaits...)
+				sort.Float64s(cp)
+				bucket.SlotWaitP50MS = round1(percentile(cp, 0.50))
+				bucket.SlotWaitP95MS = round1(percentile(cp, 0.95))
+			}
+			sum.Buckets[key] = bucket
+		}
+	}
+
 	return sum
+}
+
+type interferenceSample struct {
+	ts    time.Time
+	step  int
+	kind  string
+	valMS float64
+}
+
+func (b *Builder) recordInterferenceSample(ts time.Time, step int, kind string, valMS float64) {
+	b.interferenceSamples = append(b.interferenceSamples, interferenceSample{
+		ts:    ts,
+		step:  step,
+		kind:  kind,
+		valMS: valMS,
+	})
 }
 
 // SummarizeFiles merges multiple JSONL event shard files in a single streaming
