@@ -217,9 +217,10 @@ sequenceDiagram
   - `trajectories_dir` (`string`, optional): local path or `gs://` URI to a directory of `*.yaml` trajectory files (e.g., emitted by `convert-trace`) loaded into `TrajectoriesByName` / `Trajectories`.
   - `schedule_path` (`string`, optional): local path or `gs://` URI to a pre-resolved `schedule.json` (e.g., emitted by `convert-trace`) for direct trace replay.
 - **Concurrent Replay Semantics**:
-  - Multiple `SimulatedJobDriver`s run concurrently against a shared SUT, staggered by `start_offset_ms`.
+  - Multiple `SimulatedJobDriver`s run concurrently against a shared SUT, staggered by `start_offset_ms` (scaled by scenario-level `speed_multiplier` for a shared virtual clock).
   - Environment IDs are namespaced per job with a `jobSpec.Name` prefix to prevent collisions across concurrent jobs.
-  - **Deferred**: `speed_multiplier` and cross-job interference buckets are explicitly deferred to a follow-up phase.
+  - **Replay Speed Scaling (`speed_multiplier`)**: `speed_multiplier` (`> 0`, default `1.0`) on `Scenario`, `JobSpec`, and `swebench-loader -speed` scales `Step.Think` (with `PaceStartToStart` subtracting `lastStepDur` *after* scaling `Step.Think`, clamped at `0`), `step_pause_ms`, and `open-loop` `arrival_rate` / `duration_sec`, and is recorded as provenance in `run_window.json` and `report.json`.
+  - **Cross-Job Interference Buckets**: `swebench/report.go` buckets operation latencies by concurrently active jobs (`"1"`, `"2"`, `"3+"`) in `InterferenceSummary.Buckets`.
 
 ### 4.4 Streaming Reporter, Validator & Comparator (`swebench/report.go`, `validate.go`, `compare.go`)
 - **Streaming Aggregation**:

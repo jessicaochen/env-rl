@@ -138,9 +138,11 @@ accepts the previous version.
   underlying backend control plane (`ateapi` on Substrate or Kubernetes CRDs on
   Agent Sandbox, to isolate and price each abstraction layer).
 - **Scenario**: one benchmark run against a single SUT. SUT config, repeat count
-  (independent experiment repeats), optional `variants` (e.g., `baseline` vs.
-  `feature` overlays), and a list of jobs. Its hash is recorded in the system
-  description.
+  (independent experiment repeats), optional `speed_multiplier` (`> 0`, default
+  `1.0`, scaling the shared virtual clock for `start_offset_ms`, `Step.Think`,
+  `step_pause_ms`, and `open-loop` `arrival_rate` / `duration_sec`), optional
+  `variants` (e.g., `baseline` vs. `feature` overlays), and a list of jobs. Its
+  hash is recorded in the system description.
 - **Feature overlay (Variant)**: a self-contained YAML bundle layered onto a
   base `Scenario` (`--overlay feature.yaml` or `variants:`) to benchmark a new
   feature against a baseline on the **exact same resolved `schedule.json`**
@@ -159,8 +161,10 @@ accepts the previous version.
   4. `thresholds` / `validity`: optional feature-specific validity checks and
      `compare` regression bounds.
 - **Job**: one RL loop. Fields: id, kind (`simulated` | `real`), mode for real
-  jobs (`measure` | `trace`), start offset (`start_offset_ms`), steps, tasks per
-  step (batch size), group size (rollouts/trajectories per task;
+  jobs (`measure` | `trace`), start offset (`start_offset_ms`), optional
+  per-job `speed_multiplier` (`> 0`, default `1.0`, scaling `Step.Think`,
+  `step_pause_ms`, and `open-loop` `arrival_rate` / `duration_sec`), steps,
+  tasks per step (batch size), group size (rollouts/trajectories per task;
   `trajectories_per_step = group_size * tasks_per_step`), concurrency
   (`max_concurrent`), step pause (simulated trainer gradient + weight-sync
   interval between rollout barriers), prefetch policy (whether next-step
@@ -279,8 +283,14 @@ generation and pre-warming are never the throughput bottleneck. Modes:
   namespaced per job with a `jobSpec.Name` prefix. `convert-trace` supports
   `-portable-replay` to preserve `write_file` byte sizes, `read_file`,
   `Step.Think`, `step_pause_ms`, and real command load across different
-  container images without no-op stubs. (`speed_multiplier` and cross-job
-  interference buckets are explicitly deferred to a follow-up phase.)
+  container images without no-op stubs.
+- **Replay `speed_multiplier` and cross-job interference buckets**:
+  - `speed_multiplier` (`number`, `> 0`, optional, default `1.0`) on `Scenario`
+    and `JobSpec` (and CLI `-speed` flag on `swebench-loader`):
+    - Scenario-level `speed_multiplier` scales `start_offset_ms` (`effective_offset = start_offset_ms / speed_multiplier`) to preserve a shared virtual clock across all jobs.
+    - Effective job `speed_multiplier` (job-level override if set, else scenario-level, else `1.0`) scales `Step.Think` (`scaled_think = Step.Think / speed_multiplier`; when `PaceStartToStart` is enabled, `lastStepDur` is subtracted *after* scaling `Step.Think`, clamped at `0`), `step_pause_ms` (`step_pause_ms / speed_multiplier`), and `open-loop` `arrival_rate` (`arrival_rate * speed_multiplier`) and `duration_sec` (`duration_sec / speed_multiplier`).
+    - Recorded as `speed_multiplier` provenance in `run_window.json` (`RunWindow`) and `report.json` (`Report`).
+  - Cross-job interference buckets: `swebench/report.go` groups operation latencies (e.g., `create`, `ttfi`, `slot_wait`) into concurrency buckets (`"1"`, `"2"`, `"3+"`) based on the number of concurrently active jobs at the time of each event.
 
 ### 5.5 SDK instrumentation
 In `measure` mode, the SDK exports in-memory Prometheus metrics (counters and
@@ -458,8 +468,9 @@ can ingest runs without custom parsers. The report gives:
 - **Feature / diagnostic metrics (`custom_metrics`)**: any feature-specific
   metrics collected via Feature Overlay `diagnostics` or event extension maps,
   rendered in a dedicated report section and emitted as `stats.jsonl` rows.
-- **Multi-job interference**: a cross-job timeline with latency split by how
-  many other jobs were active, plus run validity and the system description.
+- **Multi-job interference**: a cross-job timeline with latency split into
+  concurrently active job buckets (`1`, `2`, `3+` active jobs), plus run
+  validity and the system description.
 
 The comparator diffs two reports (including `custom_metrics`) against base and
 feature-overlay thresholds.
