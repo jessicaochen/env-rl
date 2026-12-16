@@ -159,13 +159,18 @@ accepts the previous version.
   4. `thresholds` / `validity`: optional feature-specific validity checks and
      `compare` regression bounds.
 - **Job**: one RL loop. Fields: id, kind (`simulated` | `real`), mode for real
-  jobs (`measure` | `trace`), start offset, steps, tasks per step (batch size),
-  group size (rollouts/trajectories per task; `trajectories_per_step =
-  group_size * tasks_per_step`), concurrency (`max_concurrent`), step pause
-  (simulated trainer gradient + weight-sync interval between rollout barriers),
-  prefetch policy (whether next-step images/templates or pools are warmed ahead
-  of the step boundary), park policy (`suspend-async` | `suspend-sync` | `fork`
-  | `delete` | `none`), dataset.
+  jobs (`measure` | `trace`), start offset (`start_offset_ms`), steps, tasks per
+  step (batch size), group size (rollouts/trajectories per task;
+  `trajectories_per_step = group_size * tasks_per_step`), concurrency
+  (`max_concurrent`), step pause (simulated trainer gradient + weight-sync
+  interval between rollout barriers), prefetch policy (whether next-step
+  images/templates or pools are warmed ahead of the step boundary), park policy
+  (`suspend-async` | `suspend-sync` | `fork` | `delete` | `none`), dataset,
+  optional `trajectories_dir` (local path or `gs://` URI to a directory of
+  `*.yaml` trajectory files, e.g., emitted by `convert-trace`, loaded into
+  `TrajectoriesByName` / `Trajectories`), and optional `schedule_path` (local
+  path or `gs://` URI to a pre-resolved `schedule.json`, e.g., emitted by
+  `convert-trace`, for direct trace replay).
 - **Workload**: dataset manifest, trajectories and a schedule.
 - **Dataset manifest**: instances with a digest-pinned image, prompt material,
   grader inputs and the image-specific setup and reset steps.
@@ -264,6 +269,18 @@ generation and pre-warming are never the throughput bottleneck. Modes:
   and operation errors/retries/timeouts. Replaces today's fixed fleet.
 - **open-loop** (optional): Poisson arrivals regardless of completion, to find
   the throughput knee.
+- **Multi-job trace replay**: multiple simulated jobs (`SimulatedJobDriver`s)
+  can replay converted traces concurrently against a shared SUT, staggered by
+  `start_offset_ms`. Each job may specify `schedule_path` (local or `gs://` URI
+  to a pre-resolved `schedule.json`) and `trajectories_dir` (local or `gs://`
+  URI to `*.yaml` trajectory files loaded into `TrajectoriesByName` /
+  `Trajectories`). To prevent environment ID collisions when concurrent jobs
+  replay overlapping trace IDs against the shared SUT, environment IDs are
+  namespaced per job with a `jobSpec.Name` prefix. `convert-trace` supports
+  `-portable-replay` to preserve `write_file` byte sizes, `read_file`,
+  `Step.Think`, `step_pause_ms`, and real command load across different
+  container images without no-op stubs. (`speed_multiplier` and cross-job
+  interference buckets are explicitly deferred to a follow-up phase.)
 
 ### 5.5 SDK instrumentation
 In `measure` mode, the SDK exports in-memory Prometheus metrics (counters and

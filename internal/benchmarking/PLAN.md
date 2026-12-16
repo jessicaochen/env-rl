@@ -210,6 +210,16 @@ sequenceDiagram
   - `clients/python/src/ate_env_rl/telemetry/trace_recorder.py` attaches an OpenTelemetry `SpanProcessor` to `tracing.py`'s existing spans when `ENV_BENCH_MODE=trace`, serializing each completed `ate_env_client.*` and `ate_env_fleet.*` span as a `TraceEvent` line in `$ARTIFACT_DIR/trace.jsonl`.
 - **Trace Converter (`internal/benchmarking/trace/convert.go` — `W12`)**:
   - Streams `trace.jsonl`, groups calls by `(job, step, env_id)`, computes `Step.Think` as the timestamp gap between consecutive sandbox operations on the same environment (capturing LLM/sampler think time), computes `step_pause_ms` as the gap between step rollout barriers, writes one replayable `Trajectory` YAML per distinct call pattern, and emits `$ARTIFACT_DIR/schedule.json`.
+  - Supports `-portable-replay` to preserve `write_file` byte sizes, `read_file`, `Step.Think`, `step_pause_ms`, and real command load across different container images without no-op stubs.
+
+### 4.3.1 Multi-Job Trace Replay (`job/simulated.go`, `schema/scenario.go`)
+- **`JobSpec` Trace Replay Inputs**:
+  - `trajectories_dir` (`string`, optional): local path or `gs://` URI to a directory of `*.yaml` trajectory files (e.g., emitted by `convert-trace`) loaded into `TrajectoriesByName` / `Trajectories`.
+  - `schedule_path` (`string`, optional): local path or `gs://` URI to a pre-resolved `schedule.json` (e.g., emitted by `convert-trace`) for direct trace replay.
+- **Concurrent Replay Semantics**:
+  - Multiple `SimulatedJobDriver`s run concurrently against a shared SUT, staggered by `start_offset_ms`.
+  - Environment IDs are namespaced per job with a `jobSpec.Name` prefix to prevent collisions across concurrent jobs.
+  - **Deferred**: `speed_multiplier` and cross-job interference buckets are explicitly deferred to a follow-up phase.
 
 ### 4.4 Streaming Reporter, Validator & Comparator (`swebench/report.go`, `validate.go`, `compare.go`)
 - **Streaming Aggregation**:
